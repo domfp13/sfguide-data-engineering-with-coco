@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write        # lets the fixer push its commit to the PR branch
   pull-requests: write
 
 jobs:
@@ -18,16 +18,18 @@ jobs:
       SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
       SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
       DBT_PROFILES_DIR: ${{ github.workspace }}/.github/dbt
+      PLUGIN_DIR: .cortex/plugins/coco-de-guide
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.head_ref || github.ref_name }}
           fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dbt (used by the dbt-review agent)
+      - name: Install dbt (used by the agents)
         run: pip install dbt-core dbt-snowflake
 
       - name: Configure Snowflake connection
@@ -46,36 +48,104 @@ jobs:
           curl -LsS https://ai.snowflake.com/static/cc-scripts/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run dbt-review agent
+      # ---- 1. Review ---------------------------------------------------------
+      - name: "1. Review: dbt-review agent"
         run: |
           echo "Changed models vs origin/main:"
           git diff --name-only origin/main -- 'dbt/models/*.sql' || true
           echo "Starting dbt-review agent at $(date -u +%H:%M:%SZ)..."
-          # Stream both stdout and stderr live to the job log while still capturing them
           cortex --print "Use the dbt-review agent to review the changes in this PR" \
-            --plugin-dir .cortex/plugins/coco-de-guide \
+            --plugin-dir "$PLUGIN_DIR" \
             --allowed-tools bash,read,grep,glob,task \
-            2> >(tee cortex-stderr.log >&2) | tee review.md || true
+            2> >(tee review-stderr.log >&2) | tee review.md || true
           echo "dbt-review agent finished at $(date -u +%H:%M:%SZ)"
 
-      - name: Publish review to job summary
-        if: always()
+      - name: Decide whether a fix is needed
+        id: verdict
         run: |
-          if [ -s review.md ]; then cat review.md >> "$GITHUB_STEP_SUMMARY"; else echo "No review output — see the Run dbt-review agent step log." >> "$GITHUB_STEP_SUMMARY"; fi
+          if grep -q "CHANGES REQUIRED" review.md; then
+            echo "needs_fix=true" >> "$GITHUB_OUTPUT"
+            echo "Review verdict: CHANGES REQUIRED → handing off to dbt-fixer"
+          else
+            echo "needs_fix=false" >> "$GITHUB_OUTPUT"
+            echo "Review verdict: no fix needed"
+          fi
 
-      - name: Post review comment
-        if: github.event_name == 'pull_request'
+      # ---- 2. Fix ------------------------------------------------------------
+      - name: "2. Fix: dbt-fixer agent"
+        if: steps.verdict.outputs.needs_fix == 'true'
+        run: |
+          echo "Starting dbt-fixer agent at $(date -u +%H:%M:%SZ)..."
+          cortex --print "Use the dbt-fixer agent to fix every failure reported in review.md" \
+            --plugin-dir "$PLUGIN_DIR" \
+            --allowed-tools bash,read,grep,glob,edit,write,task \
+            2> >(tee fix-stderr.log >&2) | tee fix.md || true
+          echo "dbt-fixer agent finished at $(date -u +%H:%M:%SZ)"
+          echo "::group::Changes made by the fixer"
+          git --no-pager diff
+          echo "::endgroup::"
+
+      - name: Commit and push fix
+        id: push
+        if: steps.verdict.outputs.needs_fix == 'true'
+        run: |
+          # Only model files may be committed by the agent
+          git add dbt/models/
+          if git diff --cached --quiet; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            echo "Fixer made no changes."
+            exit 0
+          fi
+          git config user.name "dbt-fixer[bot]"
+          git config user.email "dbt-fixer[bot]@users.noreply.github.com"
+          git commit -m "fix(dbt): auto-remediate review findings [dbt-fixer]"
+          git push origin HEAD
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      # ---- 3. Verify ---------------------------------------------------------
+      - name: "3. Verify: re-run dbt-review agent"
+        if: steps.push.outputs.pushed == 'true'
+        run: |
+          cortex --print "Use the dbt-review agent to review the changes in this PR" \
+            --plugin-dir "$PLUGIN_DIR" \
+            --allowed-tools bash,read,grep,glob,task \
+            2> >(tee verify-stderr.log >&2) | tee verify.md || true
+
+      # ---- Report ------------------------------------------------------------
+      - name: Build report
+        if: always()
+        env:
+          PUSHED: ${{ steps.push.outputs.pushed }}
+          SHA: ${{ steps.push.outputs.sha }}
+        run: |
+          {
+            echo "## 🤖 Autonomous dbt review"
+            echo
+            echo "### 1. Review"
+            if [ -s review.md ]; then cat review.md; else echo "_No review output — check the workflow logs._"; fi
+            if [ -s fix.md ]; then
+              echo; echo "### 2. Fix"
+              cat fix.md
+              if [ "$PUSHED" = "true" ]; then echo; echo "Pushed fix commit \`$SHA\` to this branch."; fi
+            fi
+            if [ -s verify.md ]; then
+              echo; echo "### 3. Verify"
+              cat verify.md
+            fi
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post report comment
+        if: always() && github.event_name == 'pull_request'
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            let body = fs.existsSync('review.md') ? fs.readFileSync('review.md', 'utf8').trim() : '';
-            if (!body) {
-              body = 'The dbt-review agent produced no output. Check the workflow logs for details.';
-            }
+            const body = fs.existsSync('report.md') ? fs.readFileSync('report.md', 'utf8') : 'No report produced — check the workflow logs.';
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: `## dbt-review\n\n${body}`,
+              body,
             });
